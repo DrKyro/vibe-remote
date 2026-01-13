@@ -68,6 +68,10 @@ class MessageHandler:
                 if await self._handle_inline_stop(context):
                     return
 
+            # Check for branch selection input
+            if await self._handle_branch_selection_input(context, message):
+                return
+
             base_session_id, working_path, composite_key = (
                 self.session_handler.get_session_info(context)
             )
@@ -117,10 +121,13 @@ class MessageHandler:
 
             # Import handlers to avoid circular dependency
             from .settings_handler import SettingsHandler
-            from .command_handlers import CommandHandlers
 
-            settings_handler = SettingsHandler(self.controller)
-            command_handlers = CommandHandlers(self.controller)
+            # Reuse existing handlers to preserve state (e.g., pending newtask selections)
+            settings_handler = getattr(self.controller, "settings_handler", None) or SettingsHandler(self.controller)
+            command_handlers = getattr(self.controller, "command_handler", None)
+            if command_handlers is None:
+                from .command_handlers import CommandHandlers
+                command_handlers = CommandHandlers(self.controller)
 
             # Route based on callback data
             if callback_data.startswith("toggle_msg_"):
@@ -165,12 +172,34 @@ class MessageHandler:
                     footer="This feature is coming soon!",
                 )
                 await self.im_client.send_message(context, info_text)
+            elif callback_data.startswith("newtask_repo:"):
+                token = callback_data.split(":", 1)[1]
+                await command_handlers.handle_newtask_callback(context, token)
+            elif callback_data.startswith("newtask_branch:"):
+                token = callback_data.split(":", 1)[1]
+                await command_handlers.handle_newtask_branch_callback(context, token)
+            elif callback_data.startswith("newtask_branch_page:"):
+                token = callback_data.split(":", 1)[1]
+                await command_handlers.handle_newtask_branch_page_callback(context, token)
+            elif callback_data.startswith("delete_topic_confirm:"):
+                parts = callback_data.split(":", 3)
+                if len(parts) == 4:
+                    _, chat_id, topic_id, decision = parts
+                    confirmed = decision == "yes"
+                    await command_handlers.handle_delete_topic_confirmation(
+                        context, chat_id, topic_id, confirmed
+                    )
+                else:
+                    await self.im_client.send_message(
+                        context, "⚠️ 无效的删除确认参数。", parse_mode="plain"
+                    )
 
             else:
                 logger.warning(f"Unknown callback data: {callback_data}")
                 await self.im_client.send_message(
                     context,
                     self.formatter.format_warning(f"Unknown action: {callback_data}"),
+                    parse_mode="plain",
                 )
 
         except Exception as e:
@@ -223,6 +252,89 @@ class MessageHandler:
             "if this channel is routed to Codex."
         )
         await self.im_client.send_message(context, msg)
+
+    async def _handle_branch_selection_input(self, context: MessageContext, message: str) -> bool:
+        """Check if user is selecting a branch and handle it"""
+        try:
+            # Get command handlers
+            command_handlers = getattr(self.controller, "command_handler", None)
+            if command_handlers is None:
+                from .command_handlers import CommandHandlers
+                command_handlers = CommandHandlers(self.controller)
+
+            # Check if there's a pending branch selection for this user
+            pending_data = None
+            for token, data in command_handlers.pending_newtask_branch_requests.items():
+                if data.get("chat_id") == context.channel_id and data.get("user_id") == context.user_id and "branches" in data:
+                    pending_data = data
+                    pending_token = token
+                    break
+
+            if not pending_data:
+                return False
+
+            branches = pending_data.get("branches", [])
+            user_input = message.strip()
+
+            # Check if input is a number
+            try:
+                index = int(user_input) - 1  # Convert to 0-based index
+                if 0 <= index < len(branches):
+                    selected_branch = branches[index]
+                    # Create a fake callback data
+                    await command_handlers.handle_newtask_branch_callback_direct(
+                        context, pending_token, selected_branch
+                    )
+                    return True
+            except ValueError:
+                pass
+
+            # First, check for exact match
+            exact_match = None
+            for b in branches:
+                if b.lower() == user_input.lower():
+                    exact_match = b
+                    break
+
+            if exact_match:
+                # Exact match found - use it
+                matched_branches = [exact_match]
+            else:
+                # No exact match - find all branches containing the input
+                matched_branches = [b for b in branches if user_input.lower() in b.lower()]
+
+            if len(matched_branches) == 1:
+                selected_branch = matched_branches[0]
+                await command_handlers.handle_newtask_branch_callback_direct(
+                    context, pending_token, selected_branch
+                )
+                return True
+            elif len(matched_branches) > 1:
+                # Ambiguous - prioritize common branches and show matches
+                priority = ["main", "master", "develop", "dev", "origin/main", "origin/master", "origin/develop", "origin/dev"]
+                prioritized_matches = []
+                # First add priority branches that match
+                for p in priority:
+                    if p in matched_branches:
+                        prioritized_matches.append(p)
+                # Then add remaining matches in their original order
+                for b in matched_branches:
+                    if b not in prioritized_matches:
+                        prioritized_matches.append(b)
+
+                matches_text = "\n".join(f"• {b}" for b in prioritized_matches)
+                await self.im_client.send_message(
+                    context,
+                    f"⚠️ 匹配到多个分支，请更具体一些：\n{matches_text}",
+                    parse_mode="plain"
+                )
+                return True
+
+            return False
+
+        except Exception as e:
+            logger.error(f"Error handling branch selection input: {e}")
+            return False
 
     async def _delete_ack(self, channel_id: str, request: AgentRequest):
         """Delete acknowledgement message if it still exists."""
